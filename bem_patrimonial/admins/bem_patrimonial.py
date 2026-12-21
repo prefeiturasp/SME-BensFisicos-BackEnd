@@ -1,5 +1,6 @@
 import logging
 import re
+from decimal import Decimal, InvalidOperation
 
 from django.contrib import admin, messages
 from django.contrib.auth import get_user_model
@@ -270,6 +271,79 @@ class BemPatrimonialResource(resources.ModelResource):
             return ""
         return str(value).strip()
 
+    @staticmethod
+    def _agrupamento_milhar_valido(parte: str, separador: str) -> bool:
+        """Valida agrupamento de milhar: 1 a 3 dígitos e grupos seguintes de 3."""
+        grupos = parte.split(separador)
+        if len(grupos) < 2:
+            return False
+        if not grupos[0].isdigit() or not 1 <= len(grupos[0]) <= 3:
+            return False
+        return all(len(grupo) == 3 and grupo.isdigit() for grupo in grupos[1:])
+
+    def _normalizar_valor_com_ambos_separadores(self, texto: str, sinal: str) -> str | None:
+        separador_decimal = "," if texto.rfind(",") > texto.rfind(".") else "."
+        separador_milhar = "." if separador_decimal == "," else ","
+        if texto.count(separador_decimal) != 1:
+            return None
+        inteiro, decimal = texto.rsplit(separador_decimal, 1)
+        if not decimal.isdigit():
+            return None
+        if not inteiro.isdigit() and not self._agrupamento_milhar_valido(inteiro, separador_milhar):
+            return None
+        return f"{sinal}{inteiro.replace(separador_milhar, '')}.{decimal}"
+
+    @staticmethod
+    def _normalizar_valor_com_virgula(texto: str, sinal: str) -> str | None:
+        if texto.count(",") != 1:
+            return None
+        inteiro, decimal = texto.split(",")
+        if not inteiro.isdigit() or not decimal.isdigit():
+            return None
+        return f"{sinal}{inteiro}.{decimal}"
+
+    def _normalizar_valor_com_ponto(self, texto: str, sinal: str) -> str | None:
+        if self._agrupamento_milhar_valido(texto, "."):
+            return f"{sinal}{texto.replace('.', '')}"
+        if texto.count(".") != 1:
+            return None
+        inteiro, decimal = texto.split(".")
+        if not inteiro.isdigit() or not decimal.isdigit():
+            return None
+        return f"{sinal}{texto}"
+
+    def _normalizar_valor_unitario(self, raw) -> str | None:
+        """
+        Normaliza o valor unitário para string decimal com ponto.
+
+        - Valores numéricos da planilha (int, float, Decimal) preservam o ponto
+          decimal: 350.01 -> "350.01".
+        - Textos no padrão brasileiro com vírgula decimal e ponto de milhar:
+          "350,01" -> "350.01"; "10.349,23" -> "10349.23";
+          "299.445.545,99" -> "299445545.99".
+        - Textos com ponto decimal, sem vírgula: "639.10" -> "639.10";
+          "20.00" -> "20.00".
+        - Textos com milhar em vírgula e decimal em ponto: "1,234.56" -> "1234.56".
+        - Retorna "" para valor vazio e None para formato inválido.
+        """
+        if raw is None:
+            return ""
+        if isinstance(raw, (int, float, Decimal)):
+            return str(raw).strip()
+        texto = self._normalizar_valor(raw)
+        if not texto:
+            return ""
+        sinal = ""
+        if texto[0] in "+-":
+            sinal, texto = texto[0], texto[1:]
+        if "," in texto and "." in texto:
+            return self._normalizar_valor_com_ambos_separadores(texto, sinal)
+        if "," in texto:
+            return self._normalizar_valor_com_virgula(texto, sinal)
+        if "." in texto:
+            return self._normalizar_valor_com_ponto(texto, sinal)
+        return f"{sinal}{texto}" if texto.isdigit() else None
+
     def _normalizar_numero_patrimonial(self, raw):
         """
         Normaliza o número patrimonial para o formato atual quando possível.
@@ -368,16 +442,21 @@ class BemPatrimonialResource(resources.ModelResource):
             }
         )
 
-    def _parse_valor_unitario(self, raw: str, linha: int, numero_patrimonial: str):
-        """Converte string para Decimal. Registra erro e retorna None se inválido."""
-        if not raw:
+    def _parse_valor_unitario(self, raw, linha: int, numero_patrimonial: str):
+        """Converte valor para Decimal usando a mesma normalização da gravação.
+
+        Registra erro e retorna None se inválido.
+        """
+        normalizado = self._normalizar_valor_unitario(raw)
+        if normalizado == "":
             self._registrar_erro(linha, numero_patrimonial, "valor_unitario", "Campo obrigatório.")
             return None
         try:
-            from decimal import Decimal, InvalidOperation
-
-            normalizado = raw.strip().replace(".", "").replace(",", ".")
+            if normalizado is None:
+                raise InvalidOperation
             valor = Decimal(normalizado)
+            if not valor.is_finite():
+                raise InvalidOperation
         except (InvalidOperation, ValueError):
             self._registrar_erro(
                 linha, numero_patrimonial, "valor_unitario", "Valor inválido. Use o formato 0,00 ou 0.000,00."
@@ -492,10 +571,9 @@ class BemPatrimonialResource(resources.ModelResource):
             linha_original = self._numero_linha_original(idx)
             normalizado = numero_normalizado[0]
             numero_para_erro = normalizado if normalizado is not None else ""
-            valor_raw = self._normalizar_valor(row.get("valor_unitario"))
 
             self._validar_campos_obrigatorios(linha_original, numero_para_erro, row)
-            self._parse_valor_unitario(valor_raw, linha_original, numero_para_erro)
+            self._parse_valor_unitario(row.get("valor_unitario"), linha_original, numero_para_erro)
             self._validar_numero_patrimonial(linha_original, numero_normalizado, numeros_vistos, numeros_cadastrados)
 
         return self._erros_por_linha
@@ -632,11 +710,12 @@ class BemPatrimonialResource(resources.ModelResource):
             valor = self._normalizar_valor(row.get(campo))
             row[campo] = valor if valor else "-"
 
-        # Normaliza valor_unitario: "2,50" → "2.50" para o DecimalWidget
+        # Normaliza valor_unitario para string decimal com ponto:
+        # numérico preserva o ponto; texto brasileiro troca milhar e vírgula.
         if "valor_unitario" in row:
-            raw = self._normalizar_valor(row.get("valor_unitario"))
-            if raw:
-                row["valor_unitario"] = raw.replace(".", "").replace(",", ".")
+            normalizado = self._normalizar_valor_unitario(row.get("valor_unitario"))
+            if normalizado:
+                row["valor_unitario"] = normalizado
 
     def get_instance(self, instance_loader, row):
         # Sempre retorna None para forçar criação de novo registro.
