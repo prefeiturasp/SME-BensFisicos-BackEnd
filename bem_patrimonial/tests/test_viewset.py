@@ -1,13 +1,17 @@
+from datetime import date
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from bem_patrimonial import constants
 from bem_patrimonial.models import (
+    BaixaFisicaBemPatrimonial,
+    BaixaFisicaBensItem,
     BemPatrimonial,
     TransferenciaBemPatrimonial,
     TransferenciaBensItem,
@@ -57,6 +61,42 @@ class BemPatrimonialViewSetTest(TestCase):
         }
         data.update(kwargs)
         return BemPatrimonial.objects.create(**data)
+
+    def _vincular_baixa_fisica_aceita(self, bem, data_baixa):
+        baixa = BaixaFisicaBemPatrimonial.objects.create(
+            unidade_administrativa_origem=self.ua,
+            numero_processo_baixa="PROC-BAIXA",
+            status=constants.ACEITA,
+            criado_por=self.user,
+            data_baixa=data_baixa,
+        )
+        BaixaFisicaBensItem.objects.create(baixa=baixa, bem=bem)
+
+    def _criar_cenario_baixados(self):
+        ano_corrente = timezone.localdate().year
+        ativo = self._mk_bem(
+            nome="Bem ativo",
+            numero_patrimonial="000.000000701-0",
+            status=constants.APROVADO,
+        )
+        vigente = self._mk_bem(
+            nome="Bem baixado vigente",
+            numero_patrimonial="000.000000702-0",
+            status=constants.BAIXA_FISICA,
+        )
+        self._vincular_baixa_fisica_aceita(vigente, date(ano_corrente, 1, 1))
+        antigo = self._mk_bem(
+            nome="Bem baixado antigo",
+            numero_patrimonial="000.000000703-0",
+            status=constants.BAIXA_FISICA,
+        )
+        self._vincular_baixa_fisica_aceita(antigo, date(ano_corrente - 2, 12, 31))
+        transferido = self._mk_bem(
+            nome="Bem transferido",
+            numero_patrimonial="000.000000704-0",
+            status=constants.TRANSFERIDO,
+        )
+        return ativo, vigente, antigo, transferido
 
     def test_list_bens(self):
         self._mk_bem()
@@ -108,8 +148,12 @@ class BemPatrimonialViewSetTest(TestCase):
             self.assertEqual(list(gerar_pdf.call_args.args[0].values_list("pk", flat=True)), [permitido.pk])
 
     def test_relatorio_retorna_pdf_e_respeita_filtro_de_baixados(self):
+        ano_corrente = timezone.localdate().year
         ativo = self._mk_bem(nome="Mesa ativa", status=constants.APROVADO)
-        baixado = self._mk_bem(nome="Mesa baixada", status=constants.BAIXA_FISICA)
+        baixado_vigente = self._mk_bem(nome="Mesa baixada vigente", status=constants.BAIXA_FISICA)
+        self._vincular_baixa_fisica_aceita(baixado_vigente, date(ano_corrente, 1, 1))
+        baixado_antigo = self._mk_bem(nome="Mesa baixada antiga", status=constants.BAIXA_FISICA)
+        self._vincular_baixa_fisica_aceita(baixado_antigo, date(ano_corrente - 2, 12, 31))
         url = reverse("bens-relatorio")
 
         response = self.client.get(url)
@@ -119,16 +163,84 @@ class BemPatrimonialViewSetTest(TestCase):
         self.assertIn("relatorio-bens-patrimoniais.pdf", response["Content-Disposition"])
         self.assertTrue(response.content.startswith(b"%PDF-"))
         with patch("bem_patrimonial.views.PDFFormat.gerar_pdf", return_value=b"%PDF-teste") as gerar_pdf:
-            for params, ids in (({}, [ativo.pk]), ({"bens_baixados": "true"}, [baixado.pk])):
+            for params, ids in (
+                ({}, [ativo.pk, baixado_vigente.pk]),
+                ({"bens_baixados": "true"}, [baixado_antigo.pk]),
+            ):
                 with self.subTest(params=params):
                     response = self.client.get(url, params)
                     self.assertEqual(response.status_code, 200)
-                    self.assertEqual(list(gerar_pdf.call_args.args[0].values_list("pk", flat=True)), ids)
+                    self.assertCountEqual(list(gerar_pdf.call_args.args[0].values_list("pk", flat=True)), ids)
 
     def test_list_bens_com_param_bens_baixados(self):
+        _, _, antigo, _ = self._criar_cenario_baixados()
         url = reverse("bens-list")
-        response = self.client.get(url, {"bens_baixados": "1"})
+        response = self.client.get(url, {"bens_baixados": "true"})
         self.assertEqual(response.status_code, 200)
+        self.assertEqual([bem["id"] for bem in response.data["results"]], [antigo.pk])
+
+    def test_list_bens_sem_status_exibe_baixado_do_ano_vigente_e_oculta_antigos_e_transferidos(self):
+        ativo, vigente, _, _ = self._criar_cenario_baixados()
+
+        response = self.client.get(reverse("bens-list"))
+
+        self.assertEqual(response.status_code, 200)
+        ids = {bem["id"] for bem in response.data["results"]}
+        self.assertEqual(ids, {ativo.pk, vigente.pk})
+
+    def test_list_bens_com_search_exibe_baixado_do_ano_vigente_por_numero_e_nome(self):
+        _, vigente, _, _ = self._criar_cenario_baixados()
+        url = reverse("bens-list")
+
+        for params in (
+            {"search": vigente.numero_patrimonial},
+            {"search": "baixado vigente"},
+        ):
+            with self.subTest(params=params):
+                response = self.client.get(url, params)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [vigente.pk])
+
+        response_antigo = self.client.get(url, {"search": "baixado antigo"})
+        self.assertEqual(response_antigo.status_code, 200)
+        self.assertEqual(response_antigo.data["results"], [])
+
+    def test_list_bens_com_status_explicito_mantem_retorno_atual(self):
+        _, vigente, antigo, transferido = self._criar_cenario_baixados()
+        url = reverse("bens-list")
+
+        por_baixa = self.client.get(url, {"status": constants.BAIXA_FISICA})
+        self.assertEqual(por_baixa.status_code, 200)
+        self.assertCountEqual(
+            [bem["id"] for bem in por_baixa.data["results"]],
+            [vigente.pk, antigo.pk],
+        )
+
+        por_transferido = self.client.get(url, {"status": constants.TRANSFERIDO})
+        self.assertEqual(por_transferido.status_code, 200)
+        self.assertEqual([bem["id"] for bem in por_transferido.data["results"]], [transferido.pk])
+
+    def test_list_bens_com_bens_baixados_e_search_respeita_recorte(self):
+        _, vigente, antigo, _ = self._criar_cenario_baixados()
+        url = reverse("bens-list")
+
+        response = self.client.get(url, {"bens_baixados": "true", "search": "baixado"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([bem["id"] for bem in response.data["results"]], [antigo.pk])
+
+        por_numero = self.client.get(
+            url,
+            {"bens_baixados": "true", "search": antigo.numero_patrimonial},
+        )
+        self.assertEqual(por_numero.status_code, 200)
+        self.assertEqual([bem["id"] for bem in por_numero.data["results"]], [antigo.pk])
+
+        por_vigente = self.client.get(
+            url,
+            {"bens_baixados": "true", "search": vigente.numero_patrimonial},
+        )
+        self.assertEqual(por_vigente.status_code, 200)
+        self.assertEqual(por_vigente.data["results"], [])
 
     def test_list_bens_com_busca_geral_uos_exibe_uo_externa(self):
         outra_uo = criar_uo(codigo="210", nome="UO Externa")
