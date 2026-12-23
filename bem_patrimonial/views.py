@@ -254,8 +254,25 @@ class BemPatrimonialViewSet(viewsets.ModelViewSet):
             return ImportacaoBemPatrimonialSerializer
         return BemPatrimonialDetailSerializer
 
-    def get_queryset(self):
-        busca_geral_uos = self.request.query_params.get("busca_geral_uos")
+    def _busca_geral_uos_ativa(self):
+        return self.request.query_params.get("busca_geral_uos") in {"1", "true", "True"}
+
+    def _tem_termo_de_busca(self):
+        search = self.request.query_params.get("search", "")
+        return any(search.replace(",", " ").split())
+
+    def filter_queryset(self, queryset):
+        queryset = super().filter_queryset(queryset)
+        if (
+            getattr(self, "action", None) == "list"
+            and self._tem_termo_de_busca()
+            and not self._busca_geral_uos_ativa()
+            and not queryset.exists()
+        ):
+            return super().filter_queryset(self.get_queryset(ignorar_escopo_usuario=True))
+        return queryset
+
+    def get_queryset(self, ignorar_escopo_usuario=False):
         qs = BemPatrimonial.objects.select_related(
             "unidade_administrativa",
             "unidade_administrativa__unidade_orcamentaria",
@@ -268,9 +285,7 @@ class BemPatrimonialViewSet(viewsets.ModelViewSet):
             or getattr(self.request.user, "is_superuser", False)
         )
 
-        if pode_visualizar_fora_escopo:
-            qs = qs.all()
-        elif busca_geral_uos in {"1", "true", "True"}:
+        if pode_visualizar_fora_escopo or ignorar_escopo_usuario or self._busca_geral_uos_ativa():
             qs = qs.all()
         else:
             qs = filtrar_queryset_bem_por_escopo_com_transferencia(self.request.user, qs)
@@ -290,13 +305,20 @@ class BemPatrimonialViewSet(viewsets.ModelViewSet):
             "sim",
         }
         if action in {"list", "relatorio"}:
+            ano_limite = timezone.localdate().year - 1
             if bens_baixados:
-                qs = qs.filter(status=constants.BAIXA_FISICA)
+                qs = qs.filter(
+                    status=constants.BAIXA_FISICA,
+                    baixa_data__year__lt=ano_limite,
+                )
             elif self.request.query_params.get("status") not in {
                 constants.BAIXA_FISICA,
                 constants.TRANSFERIDO,
             }:
-                qs = qs.exclude(status__in=[constants.BAIXA_FISICA, constants.TRANSFERIDO])
+                qs = qs.exclude(status=constants.TRANSFERIDO).exclude(
+                    status=constants.BAIXA_FISICA,
+                    baixa_data__year__lt=ano_limite,
+                )
 
         ct = ContentType.objects.get_for_model(BemPatrimonial)
         pk_as_char = Cast(OuterRef("pk"), output_field=models.CharField())

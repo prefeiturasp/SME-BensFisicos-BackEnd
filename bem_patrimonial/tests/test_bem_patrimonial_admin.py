@@ -1,3 +1,4 @@
+from decimal import Decimal
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 from unittest.mock import patch as mock_patch
@@ -255,11 +256,32 @@ class ResourceHelpersTest(_Base):
         self.assertIn("valor_unitario", campos)
 
     def test_parse_valor_unitario_virgula_retorna_decimal(self):
-        from decimal import Decimal
-
         resultado = self.resource._parse_valor_unitario("2,50", 1, "001.000000001-0")
         self.assertEqual(resultado, Decimal("2.50"))
         self.assertEqual(len(self.resource._erros_por_linha), 0)
+
+    def test_parse_valor_unitario_numerico_retorna_decimal(self):
+        resultado = self.resource._parse_valor_unitario(350.01, 1, "001.000000001-0")
+        self.assertEqual(resultado, Decimal("350.01"))
+        self.assertEqual(len(self.resource._erros_por_linha), 0)
+
+    def test_parse_valor_unitario_formatos_textuais_retornam_decimal(self):
+        casos = {
+            "350,01": Decimal("350.01"),
+            "10.349,23": Decimal("10349.23"),
+            "639.10": Decimal("639.10"),
+            "20.49": Decimal("20.49"),
+            "20.00 ": Decimal("20.00"),
+            "299.445.545,99": Decimal("299445545.99"),
+            "299.445.545": Decimal("299445545"),
+            "1,234.56": Decimal("1234.56"),
+        }
+        for raw, esperado in casos.items():
+            with self.subTest(raw=raw):
+                self.resource._erros_por_linha = []
+                resultado = self.resource._parse_valor_unitario(raw, 1, "001.000000001-0")
+                self.assertEqual(resultado, esperado)
+                self.assertEqual(self.resource._erros_por_linha, [])
 
 
 # ===========================================================================
@@ -1580,6 +1602,22 @@ class ImportacaoSucessoIntegracaoTest(_Base):
         count_antes = BemPatrimonial.objects.count()
         self._importar(ds)
         self.assertEqual(BemPatrimonial.objects.count(), count_antes + 2)
+
+    def test_importacao_valor_texto_persiste_decimais(self):
+        casos = [
+            ("001.000000066-0", "350,01", Decimal("350.01")),
+            ("001.000000067-0", "10.349,23", Decimal("10349.23")),
+            ("001.000000068-0", "639.10", Decimal("639.10")),
+            ("001.000000069-0", "20.49", Decimal("20.49")),
+            ("001.000000070-0", "20.00 ", Decimal("20.00")),
+            ("001.000000071-0", "299.445.545,99", Decimal("299445545.99")),
+        ]
+        ds = _dataset_importacao(*[(numero, "Bem", "Desc", valor, "Marca", "Modelo") for numero, valor, _ in casos])
+        self._importar(ds)
+        for numero, _, esperado in casos:
+            with self.subTest(numero=numero):
+                bem = BemPatrimonial.objects.get(numero_patrimonial=numero)
+                self.assertEqual(bem.valor_unitario, esperado)
 
     def test_importacao_usa_ua_do_usuario_nao_da_planilha(self):
         ds = _dataset_importacao(_linha_valida(numero_patrimonial="001.000000062-0"))
