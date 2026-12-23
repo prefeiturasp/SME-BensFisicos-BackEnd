@@ -305,13 +305,20 @@ class BemPatrimonialViewSet(viewsets.ModelViewSet):
             "sim",
         }
         if action in {"list", "relatorio"}:
+            ano_limite = timezone.localdate().year - 1
             if bens_baixados:
-                qs = qs.filter(status=constants.BAIXA_FISICA)
+                qs = qs.filter(
+                    status=constants.BAIXA_FISICA,
+                    baixa_data__year__lt=ano_limite,
+                )
             elif self.request.query_params.get("status") not in {
                 constants.BAIXA_FISICA,
                 constants.TRANSFERIDO,
             }:
-                qs = qs.exclude(status__in=[constants.BAIXA_FISICA, constants.TRANSFERIDO])
+                qs = qs.exclude(status=constants.TRANSFERIDO).exclude(
+                    status=constants.BAIXA_FISICA,
+                    baixa_data__year__lt=ano_limite,
+                )
 
         ct = ContentType.objects.get_for_model(BemPatrimonial)
         pk_as_char = Cast(OuterRef("pk"), output_field=models.CharField())
