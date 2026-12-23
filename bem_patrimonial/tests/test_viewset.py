@@ -58,6 +58,10 @@ class BemPatrimonialViewSetTest(TestCase):
         data.update(kwargs)
         return BemPatrimonial.objects.create(**data)
 
+    def _criar_ua_externa(self, codigo="299", nome="UA Externa"):
+        outra_uo = criar_uo(codigo=codigo, nome=f"UO {codigo}")
+        return criar_ua(nome=nome, uo=outra_uo)
+
     def test_list_bens(self):
         self._mk_bem()
         self._mk_bem()
@@ -171,6 +175,112 @@ class BemPatrimonialViewSetTest(TestCase):
         self.assertEqual(com_busca_geral.status_code, 200)
         self.assertEqual(sem_busca_geral.data["count"], 0)
         self.assertEqual(com_busca_geral.data["count"], 1)
+
+    def test_list_busca_com_resultado_no_escopo_retorna_apenas_bem_do_escopo(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        local = self._mk_bem(
+            nome="Notebook Local",
+            numero_patrimonial="000.000000600-0",
+            status=constants.APROVADO,
+        )
+        self._mk_bem(
+            nome="Notebook Externo",
+            numero_patrimonial="000.000000601-0",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+
+        for termo in ("Notebook", "000.0000006"):
+            with self.subTest(termo=termo):
+                response = self.client.get(url, {"search": termo})
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["count"], 1)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [local.pk])
+
+    def test_list_busca_sem_resultado_no_escopo_amplia_para_outra_uo(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        self._mk_bem(nome="Cadeira Local", numero_patrimonial="000.000000610-0", status=constants.APROVADO)
+        externo = self._mk_bem(
+            nome="Projetor Externo",
+            numero_patrimonial="123.456789000-0",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+
+        for termo in ("Projetor", "123.456789000-0"):
+            with self.subTest(termo=termo):
+                response = self.client.get(url, {"search": termo})
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["count"], 1)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [externo.pk])
+
+    def test_list_busca_sem_correspondencia_retorna_lista_vazia(self):
+        ua_externa = self._criar_ua_externa()
+        self._mk_bem(nome="Cadeira Local", status=constants.APROVADO)
+        self._mk_bem(nome="Projetor Externo", status=constants.APROVADO, unidade_administrativa=ua_externa)
+
+        response = self.client.get(reverse("bens-list"), {"search": "inexistente"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+
+    def test_list_sem_termo_de_busca_nao_amplia_escopo(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        local = self._mk_bem(nome="Cadeira Local", status=constants.APROVADO)
+        self._mk_bem(nome="Projetor Externo", status=constants.APROVADO, unidade_administrativa=ua_externa)
+
+        for params in ({}, {"search": ""}, {"search": "   "}):
+            with self.subTest(params=params):
+                response = self.client.get(url, params)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["count"], 1)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [local.pk])
+
+    def test_list_busca_geral_uos_true_continua_retornando_todas_as_uos(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        local = self._mk_bem(nome="Notebook Local", status=constants.APROVADO)
+        externo = self._mk_bem(
+            nome="Notebook Externo",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+
+        response = self.client.get(url, {"search": "Notebook", "busca_geral_uos": "true"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 2)
+        self.assertEqual({bem["id"] for bem in response.data["results"]}, {local.pk, externo.pk})
+
+    def test_list_busca_ampliada_mantem_demais_filtros(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        self._mk_bem(nome="Cadeira Local", status=constants.APROVADO)
+        externo_aprovado = self._mk_bem(
+            nome="Projetor Externo",
+            numero_patrimonial="123.456789100-0",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+        self._mk_bem(
+            nome="Projetor Externo Pendente",
+            numero_patrimonial="123.456789101-0",
+            status=constants.AGUARDANDO_APROVACAO,
+            unidade_administrativa=ua_externa,
+        )
+
+        response = self.client.get(url, {"search": "Projetor", "status": constants.APROVADO})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual([bem["id"] for bem in response.data["results"]], [externo_aprovado.pk])
 
     def test_operador_pode_visualizar_detalhe_de_bem_externo(self):
         outra_uo = criar_uo(codigo="211", nome="UO Externa 2")
