@@ -263,6 +263,15 @@ def envia_email_movimentacoes_pendentes_aceite(
     )
 
 
+def _formata_ua_baixa_fisica(ua):
+    """Formata a UA no padrão 'Código - Nome', com fallback para o nome."""
+    codigo = (getattr(ua, "codigo", "") or "").strip()
+    nome = (getattr(ua, "nome", "") or "").strip()
+    if codigo and nome:
+        return f"{codigo} - {nome}"
+    return nome or codigo
+
+
 def _formata_lista_bens_baixa(baixa_fisica):
     """
     Monta uma lista de identificação dos bens associados à baixa física,
@@ -306,8 +315,7 @@ def envia_email_baixa_fisica_solicitada(baixa_fisica):
 
     object_url = URL_BAIXA_FISICA_CHANGE.format(settings.ADMIN_URL, baixa_fisica.id)
 
-    ua = baixa_fisica.unidade_administrativa_origem
-    ua_info = f"{ua.codigo} – {ua.nome}" if getattr(ua, "codigo", None) else ua.nome
+    ua_info = _formata_ua_baixa_fisica(baixa_fisica.unidade_administrativa_origem)
 
     lista_bens_formatada = _formata_lista_bens_baixa(baixa_fisica) or ""
 
@@ -316,7 +324,8 @@ def envia_email_baixa_fisica_solicitada(baixa_fisica):
         "subject": subject,
         "title": "Olá!",
         "subtitle": (
-            f"Foi registrada uma solicitação de Baixa Física na unidade administrativa {ua_info}.\n\n"
+            f"Foi registrada uma solicitação de Baixa Física.\n\n"
+            f"Unidade Administrativa: {ua_info}\n\n"
             f"Número do processo de Baixa Física: {baixa_fisica.numero_processo_baixa}\n\n"
             f"Bens envolvidos:\n{lista_bens_formatada}\n\n"
             f"Acesse {object_url} para analisar a solicitação."
@@ -341,6 +350,8 @@ def envia_email_baixa_fisica_aprovada(baixa_fisica):
 
     object_url = URL_BAIXA_FISICA_CHANGE.format(settings.ADMIN_URL, baixa_fisica.id)
 
+    ua_info = _formata_ua_baixa_fisica(baixa_fisica.unidade_administrativa_origem)
+
     lista_bens_formatada = _formata_lista_bens_baixa(baixa_fisica) or ""
 
     subject = "[Bens Físicos] Sua Baixa Física foi aprovada"
@@ -350,6 +361,7 @@ def envia_email_baixa_fisica_aprovada(baixa_fisica):
         "subtitle": (
             f"A solicitação de Baixa Física de número de processo {baixa_fisica.numero_processo_baixa} "
             f"foi aprovada.\n\n"
+            f"Unidade Administrativa: {ua_info}\n\n"
             f"Bens baixados:\n{lista_bens_formatada}\n\n"
             f"Acesse {object_url} para visualizar mais detalhes."
         ),
@@ -377,6 +389,8 @@ def envia_email_baixa_fisica_correcao_solicitada(baixa_fisica, usuario_solicitan
         usuario_solicitante.nome or usuario_solicitante.username if usuario_solicitante else "gestor responsável"
     )
 
+    ua_info = _formata_ua_baixa_fisica(baixa_fisica.unidade_administrativa_origem)
+
     lista_bens_formatada = _formata_lista_bens_baixa(baixa_fisica) or ""
 
     subject = "[Bens Físicos] Correção solicitada na sua Baixa Física"
@@ -386,6 +400,7 @@ def envia_email_baixa_fisica_correcao_solicitada(baixa_fisica, usuario_solicitan
         "subtitle": (
             f"A solicitação de Baixa Física de número de processo {baixa_fisica.numero_processo_baixa} "
             f"foi devolvida para correção por {solicitante_nome}.\n\n"
+            f"Unidade Administrativa: {ua_info}\n\n"
             f"Bens envolvidos:\n{lista_bens_formatada}\n\n"
             f"Acesse {object_url} para realizar as correções necessárias."
         ),
@@ -413,6 +428,8 @@ def envia_email_baixa_fisica_cancelada(baixa_fisica, usuario_cancelador):
         usuario_cancelador.nome or usuario_cancelador.username if usuario_cancelador else "gestor responsável"
     )
 
+    ua_info = _formata_ua_baixa_fisica(baixa_fisica.unidade_administrativa_origem)
+
     lista_bens_formatada = _formata_lista_bens_baixa(baixa_fisica) or ""
 
     subject = "[Bens Físicos] Sua Baixa Física foi cancelada"
@@ -422,6 +439,7 @@ def envia_email_baixa_fisica_cancelada(baixa_fisica, usuario_cancelador):
         "subtitle": (
             f"A solicitação de Baixa Física de número de processo {baixa_fisica.numero_processo_baixa} "
             f"foi cancelada por {cancelador_nome}.\n\n"
+            f"Unidade Administrativa: {ua_info}\n\n"
             f"Bens envolvidos:\n{lista_bens_formatada}\n\n"
             f"Acesse {object_url} para visualizar mais detalhes."
         ),
