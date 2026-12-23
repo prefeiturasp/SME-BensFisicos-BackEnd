@@ -1,13 +1,17 @@
+from datetime import date
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from bem_patrimonial import constants
 from bem_patrimonial.models import (
+    BaixaFisicaBemPatrimonial,
+    BaixaFisicaBensItem,
     BemPatrimonial,
     TransferenciaBemPatrimonial,
     TransferenciaBensItem,
@@ -57,6 +61,46 @@ class BemPatrimonialViewSetTest(TestCase):
         }
         data.update(kwargs)
         return BemPatrimonial.objects.create(**data)
+
+    def _vincular_baixa_fisica_aceita(self, bem, data_baixa):
+        baixa = BaixaFisicaBemPatrimonial.objects.create(
+            unidade_administrativa_origem=self.ua,
+            numero_processo_baixa="PROC-BAIXA",
+            status=constants.ACEITA,
+            criado_por=self.user,
+            data_baixa=data_baixa,
+        )
+        BaixaFisicaBensItem.objects.create(baixa=baixa, bem=bem)
+
+    def _criar_cenario_baixados(self):
+        ano_corrente = timezone.localdate().year
+        ativo = self._mk_bem(
+            nome="Bem ativo",
+            numero_patrimonial="000.000000701-0",
+            status=constants.APROVADO,
+        )
+        vigente = self._mk_bem(
+            nome="Bem baixado vigente",
+            numero_patrimonial="000.000000702-0",
+            status=constants.BAIXA_FISICA,
+        )
+        self._vincular_baixa_fisica_aceita(vigente, date(ano_corrente, 1, 1))
+        antigo = self._mk_bem(
+            nome="Bem baixado antigo",
+            numero_patrimonial="000.000000703-0",
+            status=constants.BAIXA_FISICA,
+        )
+        self._vincular_baixa_fisica_aceita(antigo, date(ano_corrente - 2, 12, 31))
+        transferido = self._mk_bem(
+            nome="Bem transferido",
+            numero_patrimonial="000.000000704-0",
+            status=constants.TRANSFERIDO,
+        )
+        return ativo, vigente, antigo, transferido
+      
+    def _criar_ua_externa(self, codigo="299", nome="UA Externa"):
+        outra_uo = criar_uo(codigo=codigo, nome=f"UO {codigo}")
+        return criar_ua(nome=nome, uo=outra_uo)
 
     def test_list_bens(self):
         self._mk_bem()
@@ -108,8 +152,12 @@ class BemPatrimonialViewSetTest(TestCase):
             self.assertEqual(list(gerar_pdf.call_args.args[0].values_list("pk", flat=True)), [permitido.pk])
 
     def test_relatorio_retorna_pdf_e_respeita_filtro_de_baixados(self):
+        ano_corrente = timezone.localdate().year
         ativo = self._mk_bem(nome="Mesa ativa", status=constants.APROVADO)
-        baixado = self._mk_bem(nome="Mesa baixada", status=constants.BAIXA_FISICA)
+        baixado_vigente = self._mk_bem(nome="Mesa baixada vigente", status=constants.BAIXA_FISICA)
+        self._vincular_baixa_fisica_aceita(baixado_vigente, date(ano_corrente, 1, 1))
+        baixado_antigo = self._mk_bem(nome="Mesa baixada antiga", status=constants.BAIXA_FISICA)
+        self._vincular_baixa_fisica_aceita(baixado_antigo, date(ano_corrente - 2, 12, 31))
         url = reverse("bens-relatorio")
 
         response = self.client.get(url)
@@ -119,16 +167,84 @@ class BemPatrimonialViewSetTest(TestCase):
         self.assertIn("relatorio-bens-patrimoniais.pdf", response["Content-Disposition"])
         self.assertTrue(response.content.startswith(b"%PDF-"))
         with patch("bem_patrimonial.views.PDFFormat.gerar_pdf", return_value=b"%PDF-teste") as gerar_pdf:
-            for params, ids in (({}, [ativo.pk]), ({"bens_baixados": "true"}, [baixado.pk])):
+            for params, ids in (
+                ({}, [ativo.pk, baixado_vigente.pk]),
+                ({"bens_baixados": "true"}, [baixado_antigo.pk]),
+            ):
                 with self.subTest(params=params):
                     response = self.client.get(url, params)
                     self.assertEqual(response.status_code, 200)
-                    self.assertEqual(list(gerar_pdf.call_args.args[0].values_list("pk", flat=True)), ids)
+                    self.assertCountEqual(list(gerar_pdf.call_args.args[0].values_list("pk", flat=True)), ids)
 
     def test_list_bens_com_param_bens_baixados(self):
+        _, _, antigo, _ = self._criar_cenario_baixados()
         url = reverse("bens-list")
-        response = self.client.get(url, {"bens_baixados": "1"})
+        response = self.client.get(url, {"bens_baixados": "true"})
         self.assertEqual(response.status_code, 200)
+        self.assertEqual([bem["id"] for bem in response.data["results"]], [antigo.pk])
+
+    def test_list_bens_sem_status_exibe_baixado_do_ano_vigente_e_oculta_antigos_e_transferidos(self):
+        ativo, vigente, _, _ = self._criar_cenario_baixados()
+
+        response = self.client.get(reverse("bens-list"))
+
+        self.assertEqual(response.status_code, 200)
+        ids = {bem["id"] for bem in response.data["results"]}
+        self.assertEqual(ids, {ativo.pk, vigente.pk})
+
+    def test_list_bens_com_search_exibe_baixado_do_ano_vigente_por_numero_e_nome(self):
+        _, vigente, _, _ = self._criar_cenario_baixados()
+        url = reverse("bens-list")
+
+        for params in (
+            {"search": vigente.numero_patrimonial},
+            {"search": "baixado vigente"},
+        ):
+            with self.subTest(params=params):
+                response = self.client.get(url, params)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [vigente.pk])
+
+        response_antigo = self.client.get(url, {"search": "baixado antigo"})
+        self.assertEqual(response_antigo.status_code, 200)
+        self.assertEqual(response_antigo.data["results"], [])
+
+    def test_list_bens_com_status_explicito_mantem_retorno_atual(self):
+        _, vigente, antigo, transferido = self._criar_cenario_baixados()
+        url = reverse("bens-list")
+
+        por_baixa = self.client.get(url, {"status": constants.BAIXA_FISICA})
+        self.assertEqual(por_baixa.status_code, 200)
+        self.assertCountEqual(
+            [bem["id"] for bem in por_baixa.data["results"]],
+            [vigente.pk, antigo.pk],
+        )
+
+        por_transferido = self.client.get(url, {"status": constants.TRANSFERIDO})
+        self.assertEqual(por_transferido.status_code, 200)
+        self.assertEqual([bem["id"] for bem in por_transferido.data["results"]], [transferido.pk])
+
+    def test_list_bens_com_bens_baixados_e_search_respeita_recorte(self):
+        _, vigente, antigo, _ = self._criar_cenario_baixados()
+        url = reverse("bens-list")
+
+        response = self.client.get(url, {"bens_baixados": "true", "search": "baixado"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([bem["id"] for bem in response.data["results"]], [antigo.pk])
+
+        por_numero = self.client.get(
+            url,
+            {"bens_baixados": "true", "search": antigo.numero_patrimonial},
+        )
+        self.assertEqual(por_numero.status_code, 200)
+        self.assertEqual([bem["id"] for bem in por_numero.data["results"]], [antigo.pk])
+
+        por_vigente = self.client.get(
+            url,
+            {"bens_baixados": "true", "search": vigente.numero_patrimonial},
+        )
+        self.assertEqual(por_vigente.status_code, 200)
+        self.assertEqual(por_vigente.data["results"], [])
 
     def test_list_bens_com_busca_geral_uos_exibe_uo_externa(self):
         outra_uo = criar_uo(codigo="210", nome="UO Externa")
@@ -171,6 +287,112 @@ class BemPatrimonialViewSetTest(TestCase):
         self.assertEqual(com_busca_geral.status_code, 200)
         self.assertEqual(sem_busca_geral.data["count"], 0)
         self.assertEqual(com_busca_geral.data["count"], 1)
+
+    def test_list_busca_com_resultado_no_escopo_retorna_apenas_bem_do_escopo(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        local = self._mk_bem(
+            nome="Notebook Local",
+            numero_patrimonial="000.000000600-0",
+            status=constants.APROVADO,
+        )
+        self._mk_bem(
+            nome="Notebook Externo",
+            numero_patrimonial="000.000000601-0",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+
+        for termo in ("Notebook", "000.0000006"):
+            with self.subTest(termo=termo):
+                response = self.client.get(url, {"search": termo})
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["count"], 1)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [local.pk])
+
+    def test_list_busca_sem_resultado_no_escopo_amplia_para_outra_uo(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        self._mk_bem(nome="Cadeira Local", numero_patrimonial="000.000000610-0", status=constants.APROVADO)
+        externo = self._mk_bem(
+            nome="Projetor Externo",
+            numero_patrimonial="123.456789000-0",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+
+        for termo in ("Projetor", "123.456789000-0"):
+            with self.subTest(termo=termo):
+                response = self.client.get(url, {"search": termo})
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["count"], 1)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [externo.pk])
+
+    def test_list_busca_sem_correspondencia_retorna_lista_vazia(self):
+        ua_externa = self._criar_ua_externa()
+        self._mk_bem(nome="Cadeira Local", status=constants.APROVADO)
+        self._mk_bem(nome="Projetor Externo", status=constants.APROVADO, unidade_administrativa=ua_externa)
+
+        response = self.client.get(reverse("bens-list"), {"search": "inexistente"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+
+    def test_list_sem_termo_de_busca_nao_amplia_escopo(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        local = self._mk_bem(nome="Cadeira Local", status=constants.APROVADO)
+        self._mk_bem(nome="Projetor Externo", status=constants.APROVADO, unidade_administrativa=ua_externa)
+
+        for params in ({}, {"search": ""}, {"search": "   "}):
+            with self.subTest(params=params):
+                response = self.client.get(url, params)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data["count"], 1)
+                self.assertEqual([bem["id"] for bem in response.data["results"]], [local.pk])
+
+    def test_list_busca_geral_uos_true_continua_retornando_todas_as_uos(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        local = self._mk_bem(nome="Notebook Local", status=constants.APROVADO)
+        externo = self._mk_bem(
+            nome="Notebook Externo",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+
+        response = self.client.get(url, {"search": "Notebook", "busca_geral_uos": "true"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 2)
+        self.assertEqual({bem["id"] for bem in response.data["results"]}, {local.pk, externo.pk})
+
+    def test_list_busca_ampliada_mantem_demais_filtros(self):
+        url = reverse("bens-list")
+        ua_externa = self._criar_ua_externa()
+        self._mk_bem(nome="Cadeira Local", status=constants.APROVADO)
+        externo_aprovado = self._mk_bem(
+            nome="Projetor Externo",
+            numero_patrimonial="123.456789100-0",
+            status=constants.APROVADO,
+            unidade_administrativa=ua_externa,
+        )
+        self._mk_bem(
+            nome="Projetor Externo Pendente",
+            numero_patrimonial="123.456789101-0",
+            status=constants.AGUARDANDO_APROVACAO,
+            unidade_administrativa=ua_externa,
+        )
+
+        response = self.client.get(url, {"search": "Projetor", "status": constants.APROVADO})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual([bem["id"] for bem in response.data["results"]], [externo_aprovado.pk])
 
     def test_operador_pode_visualizar_detalhe_de_bem_externo(self):
         outra_uo = criar_uo(codigo="211", nome="UO Externa 2")
