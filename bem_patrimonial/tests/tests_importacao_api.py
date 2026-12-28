@@ -25,6 +25,7 @@ antes disso.
 
 import io
 from datetime import date
+from decimal import Decimal
 
 import openpyxl
 from django.contrib.auth.models import Group
@@ -808,3 +809,81 @@ class ImportacaoNormalizacaoNumeroPatrimonialTestCase(APITransactionTestCase):
         self.assertEqual(BemPatrimonial.objects.count(), count_antes)
         existente.refresh_from_db()
         self.assertEqual(existente.numero_patrimonial, "10538588879")
+
+
+class ImportacaoValorUnitarioTestCase(APITransactionTestCase):
+    """Importação pela API: persistência e validação do valor unitário."""
+
+    def setUp(self):
+        super().setUp()
+        self.uo = criar_uo(codigo=codigo_uo(95, 95, 95), nome="UO Valor", sigla="UOV")
+        self.ua = criar_ua(uo=self.uo, codigo=codigo_ua(95, 95, 95, 1), sigla="UAV", nome="UA Valor")
+        self.gestor = Usuario.objects.create_user(
+            username="gestor_valor",
+            email="gestor.valor@test.com",
+            **auth_kwargs("test123"),
+            nome="Gestor Valor",
+            is_staff=True,
+            unidade_administrativa=self.ua,
+            unidade_orcamentaria=self.uo,
+        )
+        self.gestor.groups.add(Group.objects.get_or_create(name=GRUPO_GESTOR_PATRIMONIO)[0])
+        self.client = APIClient()
+        self.client.force_authenticate(self.gestor)
+
+    def _planilha_celula_monetaria(self, valor, numero_patrimonial):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["numero_patrimonial", "nome", "descricao", "valor_unitario", "marca", "modelo"])
+        ws.append([numero_patrimonial, "Notebook", "Notebook Dell", valor, "Dell", "Latitude"])
+        ws.cell(row=2, column=4).number_format = "R$ #,##0.00"
+        buffer = io.BytesIO()
+        wb.save(buffer)
+        buffer.seek(0)
+        buffer.name = "planilha.xlsx"
+        return buffer
+
+    def _post(self, arquivo):
+        return self.client.post("/api/bens/importar/", {"arquivo": arquivo}, format="multipart")
+
+    def test_importar_celula_numerica_formatada_como_moeda_persiste_350_01(self):
+        arquivo = self._planilha_celula_monetaria(350.01, "001.000000961-0")
+        response = self._post(arquivo)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        bem = BemPatrimonial.objects.get(numero_patrimonial="001.000000961-0")
+        self.assertEqual(bem.valor_unitario, Decimal("350.01"))
+
+    def test_importar_textos_com_formatos_decimais_persistem_valores_corretos(self):
+        casos = [
+            ("001.000000962-0", "20.49", Decimal("20.49")),
+            ("001.000000963-0", "20.00 ", Decimal("20.00")),
+            ("001.000000964-0", "639.10", Decimal("639.10")),
+            ("001.000000965-0", "299.445.545,99", Decimal("299445545.99")),
+        ]
+        arquivo = _planilha_valida(
+            [[numero, "Monitor", "Monitor LG", valor, "LG", "24ML"] for numero, valor, _ in casos]
+        )
+        response = self._post(arquivo)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        for numero, _, esperado in casos:
+            with self.subTest(numero=numero):
+                bem = BemPatrimonial.objects.get(numero_patrimonial=numero)
+                self.assertEqual(bem.valor_unitario, esperado)
+
+    def test_valores_negativo_e_invalido_retornam_422_e_nada_persiste(self):
+        casos = [
+            (-10.50, "001.000000971-0"),
+            ("abc", "001.000000981-0"),
+            ("12.34.56", "001.000000982-0"),
+            ("12,34,56", "001.000000983-0"),
+        ]
+        count_antes = BemPatrimonial.objects.count()
+        for valor, numero in casos:
+            with self.subTest(valor=valor):
+                arquivo = _planilha_valida([[numero, "Caneta", "Caneta azul", valor, "BIC", "Cristal"]])
+                response = self._post(arquivo)
+                self.assertEqual(response.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY, response.data)
+                self.assertEqual(BemPatrimonial.objects.count(), count_antes)
+                self.assertFalse(BemPatrimonial.objects.filter(numero_patrimonial=numero).exists())
+                campos = [e["campo"] for e in response.data.get("erros_por_linha", [])]
+                self.assertIn("valor_unitario", campos)

@@ -77,7 +77,7 @@ class UserSimpleSerializer(serializers.ModelSerializer):
 class BemPatrimonialSimpleSerializer(serializers.ModelSerializer):
     class Meta:
         model = BemPatrimonial
-        fields = ["id", "numero_patrimonial", "nome", "descricao", "status"]
+        fields = ["id", "numero_patrimonial", "nome", "descricao", "status", "valor_unitario"]
         read_only_fields = fields
 
 

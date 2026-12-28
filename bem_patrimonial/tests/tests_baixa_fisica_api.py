@@ -182,9 +182,12 @@ class UserSimpleSerializerTestCase(BaseSetup):
 
 class BemPatrimonialSimpleSerializerTestCase(BaseSetup):
     def test_campos_retornados(self):
-        data = BemPatrimonialSimpleSerializer(self.bem).data
-        for campo in ["id", "numero_patrimonial", "nome", "descricao", "status"]:
+        serializer = BemPatrimonialSimpleSerializer(self.bem)
+        data = serializer.data
+        for campo in ["id", "numero_patrimonial", "nome", "descricao", "status", "valor_unitario"]:
             self.assertIn(campo, data)
+        self.assertTrue(serializer.fields["valor_unitario"].read_only)
+        self.assertEqual(str(data["valor_unitario"]), "1000.00")
 
 
 # ============================================================================
@@ -797,6 +800,9 @@ class BaixaFisicaViewSetRetrieveTestCase(BaseAPISetup):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertIn("itens", resp.data)
         self.assertEqual(len(resp.data["itens"]), 1)
+        for item in resp.data["itens"]:
+            self.assertIn("valor_unitario", item["bem"])
+            self.assertEqual(str(item["bem"]["valor_unitario"]), "1000.00")
 
     def test_retrieve_inexistente_retorna_404(self):
         self._auth(self.operador)
